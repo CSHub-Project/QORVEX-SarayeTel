@@ -26,3 +26,10 @@ venv/
 # Temporary files
 *.log
 .DS_Store
+file_inventory.txt
+
+# Generated outputs
+programs/*/outputs/
+
+# Archived experiments
+programs/*/experiments/archive/
