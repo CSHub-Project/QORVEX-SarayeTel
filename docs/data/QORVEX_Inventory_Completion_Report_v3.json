@@ -1,0 +1,32 @@
+{
+  "input_database": "/mnt/data/QORVEX_SarayeTel_Expanded_v2.db",
+  "output_database": "/mnt/data/QORVEX_SarayeTel_Inventory_Complete_v3.db",
+  "before": {
+    "orders": 5000,
+    "order_items": 12550,
+    "inventory_transactions": 2675,
+    "inventory_reservations": 1390,
+    "shipment_items": 9832
+  },
+  "after": {
+    "orders": 5000,
+    "order_items": 12550,
+    "inventory_transactions": 11315,
+    "inventory_reservations": 11814,
+    "shipment_items": 9832
+  },
+  "added_reservations": 10424,
+  "added_sale_ledger_movements": 8577,
+  "added_sale_quantity_milli": 26010000,
+  "stock_adjustment_movements": 63,
+  "stock_adjustment_quantity_milli": 2379900,
+  "restored_inventory_triggers": {
+    "trg_inventory_reservation_validate_insert": true,
+    "trg_inventory_outbound_validate_insert": true
+  },
+  "foreign_key_violations": 0,
+  "integrity_check": "ok",
+  "negative_available_stock_combinations": 0,
+  "shipment_vs_sale_ledger_mismatches": 0,
+  "noncancelled_order_lines_without_reservation": 0
+}
