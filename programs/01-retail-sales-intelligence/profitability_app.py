@@ -1,73 +1,116 @@
 
-import sqlite3
+"""Streamlit dashboard for Program 02: Profitability Analysis."""
+
+import sys
 from pathlib import Path
 
 import pandas as pd
-import streamlit as st
 import plotly.express as px
+import streamlit as st
 
+# --------------------------------------------------
+# Project paths and imports
+# --------------------------------------------------
 
-DB_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "datasets"
-    / "sales"
-    / "sarayetel.db"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROGRAM_DIR = Path(__file__).resolve().parent
+
+for path in (PROJECT_ROOT, PROGRAM_DIR):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from shared.load_sales_data import load_sales_data
+from profitability_analysis import (
+    calculate_profitability,
+    group_profitability,
+    summarize_profitability,
 )
 
+# --------------------------------------------------
+# Page configuration
+# --------------------------------------------------
 
 st.set_page_config(
     page_title="QORVEX | Profitability Analysis",
     page_icon="💰",
-    layout="wide"
+    layout="wide",
 )
 
+st.title("Profitability Analysis")
+st.caption("QORVEX | SarayeTel · Retail Sales Intelligence")
 
-@st.cache_data
-def load_data():
+# --------------------------------------------------
+# Custom styling
+# --------------------------------------------------
 
-    query = """
-    SELECT
-        o.order_id,
-        o.customer_id,
-        o.order_date,
-        p.product_id,
-        p.category,
-        p.brand,
-        p.model_name,
-        p.price AS selling_price,
-        pc.purchase_cost
-
-    FROM orders o
-
-    JOIN products p
-        ON o.product_id = p.product_id
-
-    JOIN product_costs pc
-        ON p.product_id = pc.product_id
+st.markdown(
     """
+    <style>
+    /* KPI values: smaller font and full number visibility */
+    [data-testid="stMetricValue"] {
+        font-size: clamp(16px, 1.45vw, 25px);
+        white-space: normal !important;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        line-height: 1.3;
+    }
 
-    with sqlite3.connect(DB_PATH) as conn:
-        df = pd.read_sql_query(query, conn)
+    [data-testid="stMetricLabel"] {
+        font-size: 14px;
+    }
 
-    df["order_date"] = pd.to_datetime(df["order_date"])
+    [data-testid="stMetricDelta"] {
+        font-size: 12px;
+    }
 
-    df["gross_profit"] = (
-        df["selling_price"] - df["purchase_cost"]
+    /* Improve chart and table spacing */
+    div[data-testid="stPlotlyChart"] {
+        width: 100%;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# --------------------------------------------------
+# Data loading
+# --------------------------------------------------
+
+@st.cache_data(show_spinner="Loading profitability data...")
+def get_data():
+    raw_data = load_sales_data()
+    return calculate_profitability(raw_data)
+
+
+try:
+    df = get_data()
+
+except Exception as exc:
+    st.error(f"Unable to load profitability data: {exc}")
+    st.stop()
+
+
+if df.empty:
+    st.warning("No order-line data is available.")
+    st.stop()
+
+
+# --------------------------------------------------
+# Currency validation
+# --------------------------------------------------
+
+currencies = sorted(
+    df["currency_code"].dropna().unique().tolist()
+)
+
+if len(currencies) != 1:
+    st.error(
+        "Multiple currencies are present. "
+        "Define an FX conversion policy before aggregating monetary values."
     )
+    st.stop()
 
-    return df
-
-
-df = load_data()
-
-
-# --------------------------------------------------
-# Header
-# --------------------------------------------------
-
-st.title("Product Profitability Dashboard")
-st.caption("QORVEX | SarayeTel - Profitability Intelligence")
-
+currency = currencies[0]
 
 # --------------------------------------------------
 # Sidebar filters
@@ -79,28 +122,68 @@ min_date = df["order_date"].min().date()
 max_date = df["order_date"].max().date()
 
 date_range = st.sidebar.date_input(
-    "Order Date Range",
+    "Order date range",
     value=(min_date, max_date),
     min_value=min_date,
-    max_value=max_date
+    max_value=max_date,
 )
 
-categories = sorted(df["category"].unique())
+statuses = sorted(
+    df["order_status"].dropna().unique().tolist()
+)
+
+default_statuses = (
+    ["fulfilled"] if "fulfilled" in statuses else statuses
+)
+
+selected_statuses = st.sidebar.multiselect(
+    "Order status",
+    statuses,
+    default=default_statuses,
+)
+
+categories = sorted(
+    df["category"].dropna().unique().tolist()
+)
 
 selected_categories = st.sidebar.multiselect(
-    "Product Categories",
+    "Product categories",
     categories,
-    default=categories
+    default=categories,
 )
 
-brands = sorted(df["brand"].unique())
+brands = sorted(
+    df["brand"].dropna().unique().tolist()
+)
 
 selected_brands = st.sidebar.multiselect(
     "Brands",
     brands,
-    default=brands
+    default=brands,
 )
 
+branches = (
+    df[["branch_id", "branch_name"]]
+    .dropna()
+    .drop_duplicates()
+    .sort_values("branch_name")
+)
+
+branch_map = {
+    f"{row.branch_name} ({row.branch_id})": int(row.branch_id)
+    for row in branches.itertuples(index=False)
+}
+
+selected_branch_labels = st.sidebar.multiselect(
+    "Branches",
+    list(branch_map.keys()),
+    default=list(branch_map.keys()),
+)
+
+selected_branch_ids = [
+    branch_map[label]
+    for label in selected_branch_labels
+]
 
 # --------------------------------------------------
 # Apply filters
@@ -110,185 +193,273 @@ if len(date_range) == 2:
 
     start_date, end_date = date_range
 
-    filtered_df = df[
-        (df["order_date"].dt.date >= start_date)
-        & (df["order_date"].dt.date <= end_date)
-        & (df["category"].isin(selected_categories))
-        & (df["brand"].isin(selected_brands))
-    ].copy()
+    mask = (
+        df["order_date"].dt.date.between(
+            start_date,
+            end_date,
+        )
+        & df["order_status"].isin(selected_statuses)
+        & df["category"].isin(selected_categories)
+        & df["brand"].isin(selected_brands)
+        & df["branch_id"].isin(selected_branch_ids)
+    )
+
+    filtered = df.loc[mask].copy()
 
 else:
-    filtered_df = df.iloc[0:0].copy()
+    filtered = df.iloc[0:0].copy()
 
 
-if filtered_df.empty:
-    st.warning("No data available for the selected filters.")
+if filtered.empty:
+    st.warning("No records match the selected filters.")
     st.stop()
 
-
 # --------------------------------------------------
-# Calculate KPIs
-# --------------------------------------------------
-
-total_revenue = filtered_df["selling_price"].sum()
-
-total_cost = filtered_df["purchase_cost"].sum()
-
-gross_profit = filtered_df["gross_profit"].sum()
-
-gross_margin = (
-    gross_profit / total_revenue * 100
-    if total_revenue else 0
-)
-
-total_orders = len(filtered_df)
-
-
-# --------------------------------------------------
-# KPI Cards
+# KPI calculations
 # --------------------------------------------------
 
-st.subheader("Key Profitability Indicators")
+summary = summarize_profitability(filtered)
 
-col1, col2, col3, col4 = st.columns(4)
+# --------------------------------------------------
+# KPI Dashboard
+# --------------------------------------------------
 
-col1.metric(
-    "Estimated Revenue",
-    f"{total_revenue / 1e9:,.2f} B"
+st.subheader("Profitability KPIs")
+
+st.caption(
+    f"All monetary values are displayed in {currency}."
 )
 
-col2.metric(
-    "Estimated Cost",
-    f"{total_cost / 1e9:,.2f} B"
+# First row
+cols = st.columns(5)
+
+cols[0].metric(
+    "Orders",
+    f"{summary['order_count']:,}",
 )
 
-col3.metric(
-    "Gross Profit",
-    f"{gross_profit / 1e9:,.2f} B"
+cols[1].metric(
+    "Net sales",
+    f"{summary['net_sales']:,.0f}",
 )
 
-col4.metric(
-    "Gross Margin",
-    f"{gross_margin:.2f}%"
+cols[2].metric(
+    "Cost of goods sold",
+    f"{summary['cost_of_goods_sold']:,.0f}",
 )
 
-st.caption(f"Total Orders: {total_orders:,}")
+cols[3].metric(
+    "Gross profit",
+    f"{summary['gross_profit']:,.0f}",
+)
+
+cols[4].metric(
+    "Gross margin",
+    f"{summary['gross_margin_pct']:.2f}%",
+)
+
+# Second row
+cols2 = st.columns(4)
+
+cols2[0].metric(
+    "Gross sales",
+    f"{summary['gross_sales']:,.0f}",
+)
+
+cols2[1].metric(
+    "Discounts",
+    f"{summary['discounts']:,.0f}",
+)
+
+cols2[2].metric(
+    "Units sold",
+    f"{summary['units_sold']:,.3f}".rstrip("0").rstrip("."),
+)
+
+cols2[3].metric(
+    "Customers",
+    f"{summary['customer_count']:,}",
+)
+
+# --------------------------------------------------
+# Methodology note
+# --------------------------------------------------
 
 st.info(
-    "Purchase costs are synthetic estimates. "
-    "Each order record is assumed to represent one unit. "
-    "This dashboard is a prototype, not actual SarayeTel financial reporting."
+    "This dashboard presents estimated gross profitability based on "
+    "order-line snapshots. Net sales are calculated after line discounts "
+    "and before tax. Cost of goods sold uses the unit cost captured at "
+    "the time of sale. Gross profit excludes operating expenses, payment "
+    "fees and other overhead. Fulfilled orders are selected by default. "
+    "Including non-fulfilled orders changes the analysis from realized "
+    "sales to an order-book estimate."
 )
 
+st.divider()
 
 # --------------------------------------------------
 # Profitability by Category
 # --------------------------------------------------
 
-st.divider()
+st.subheader("Profitability by Product Category")
 
-st.subheader("Profitability by Category")
-
-category_analysis = (
-    filtered_df.groupby("category")
-    .agg(
-        revenue=("selling_price", "sum"),
-        cost=("purchase_cost", "sum"),
-        gross_profit=("gross_profit", "sum")
-    )
-    .reset_index()
-)
-
-category_analysis["gross_margin"] = (
-    category_analysis["gross_profit"]
-    / category_analysis["revenue"] * 100
+category_data = group_profitability(
+    filtered,
+    ["category"],
+).sort_values(
+    "gross_profit",
+    ascending=True,
 )
 
 fig_category = px.bar(
-    category_analysis.sort_values("gross_profit"),
+    category_data,
     x="gross_profit",
     y="category",
     orientation="h",
-    color="gross_margin",
-    hover_data=["revenue", "cost", "gross_margin"],
-    title="Gross Profit by Category"
+    color="gross_margin_pct",
+    color_continuous_scale="RdYlGn",
+    hover_data=[
+        "orders",
+        "units_sold",
+        "net_sales",
+        "cost_of_goods_sold",
+        "gross_margin_pct",
+    ],
+    labels={
+        "gross_profit": f"Gross profit ({currency})",
+        "category": "Category",
+        "gross_margin_pct": "Gross margin (%)",
+    },
+)
+
+fig_category.update_layout(
+    xaxis_title=f"Gross profit ({currency})",
+    yaxis_title="Category",
 )
 
 st.plotly_chart(
     fig_category,
-    use_container_width=True
+    use_container_width=True,
 )
-
-
-# --------------------------------------------------
-# Profitability by Brand
-# --------------------------------------------------
 
 st.divider()
 
-st.subheader("Profitability by Brand")
+# --------------------------------------------------
+# Profitability by Brand and Branch
+# --------------------------------------------------
 
-brand_analysis = (
-    filtered_df.groupby("brand")
-    .agg(
-        revenue=("selling_price", "sum"),
-        cost=("purchase_cost", "sum"),
-        gross_profit=("gross_profit", "sum")
+left, right = st.columns(2)
+
+with left:
+
+    st.subheader("Profitability by Brand")
+
+    brand_data = group_profitability(
+        filtered,
+        ["brand"],
+    ).sort_values(
+        "gross_profit",
+        ascending=True,
     )
-    .reset_index()
-)
 
-brand_analysis["gross_margin"] = (
-    brand_analysis["gross_profit"]
-    / brand_analysis["revenue"] * 100
-)
+    fig_brand = px.bar(
+        brand_data,
+        x="gross_profit",
+        y="brand",
+        orientation="h",
+        color="gross_margin_pct",
+        color_continuous_scale="RdYlGn",
+        hover_data=[
+            "orders",
+            "units_sold",
+            "net_sales",
+            "cost_of_goods_sold",
+            "gross_margin_pct",
+        ],
+        labels={
+            "gross_profit": f"Gross profit ({currency})",
+            "brand": "Brand",
+            "gross_margin_pct": "Gross margin (%)",
+        },
+    )
 
-fig_brand = px.bar(
-    brand_analysis.sort_values("gross_profit"),
-    x="gross_profit",
-    y="brand",
-    orientation="h",
-    color="gross_margin",
-    hover_data=["revenue", "cost", "gross_margin"],
-    title="Gross Profit by Brand"
-)
+    fig_brand.update_layout(
+        xaxis_title=f"Gross profit ({currency})",
+        yaxis_title="Brand",
+    )
 
-st.plotly_chart(
-    fig_brand,
-    use_container_width=True
-)
+    st.plotly_chart(
+        fig_brand,
+        use_container_width=True,
+    )
 
+
+with right:
+
+    st.subheader("Profitability by Branch")
+
+    branch_data = group_profitability(
+        filtered,
+        ["branch_name"],
+    ).sort_values(
+        "gross_profit",
+        ascending=True,
+    )
+
+    fig_branch = px.bar(
+        branch_data,
+        x="gross_profit",
+        y="branch_name",
+        orientation="h",
+        color="gross_margin_pct",
+        color_continuous_scale="RdYlGn",
+        hover_data=[
+            "orders",
+            "units_sold",
+            "net_sales",
+            "cost_of_goods_sold",
+            "gross_margin_pct",
+        ],
+        labels={
+            "gross_profit": f"Gross profit ({currency})",
+            "branch_name": "Branch",
+            "gross_margin_pct": "Gross margin (%)",
+        },
+    )
+
+    fig_branch.update_layout(
+        xaxis_title=f"Gross profit ({currency})",
+        yaxis_title="Branch",
+    )
+
+    st.plotly_chart(
+        fig_branch,
+        use_container_width=True,
+    )
+
+st.divider()
 
 # --------------------------------------------------
 # Top 10 Products by Gross Profit
 # --------------------------------------------------
 
-st.divider()
-
 st.subheader("Top 10 Products by Gross Profit")
 
-product_analysis = (
-    filtered_df.groupby(
-        ["product_id", "brand", "model_name"]
-    )
-    .agg(
-        revenue=("selling_price", "sum"),
-        cost=("purchase_cost", "sum"),
-        gross_profit=("gross_profit", "sum"),
-        total_orders=("order_id", "count")
-    )
-    .reset_index()
-)
-
-product_analysis["gross_margin"] = (
-    product_analysis["gross_profit"]
-    / product_analysis["revenue"] * 100
+product_data = group_profitability(
+    filtered,
+    [
+        "product_id",
+        "sku",
+        "model_name",
+        "brand",
+        "category",
+    ],
 )
 
 top_products = (
-    product_analysis
+    product_data
     .nlargest(10, "gross_profit")
-    .sort_values("gross_profit")
+    .sort_values("gross_profit", ascending=True)
 )
 
 fig_products = px.bar(
@@ -298,37 +469,125 @@ fig_products = px.bar(
     color="brand",
     orientation="h",
     hover_data=[
-        "product_id",
-        "revenue",
-        "cost",
-        "total_orders",
-        "gross_margin"
+        "sku",
+        "category",
+        "orders",
+        "units_sold",
+        "net_sales",
+        "cost_of_goods_sold",
+        "gross_margin_pct",
     ],
-    title="Top 10 Products by Gross Profit"
+    labels={
+        "gross_profit": f"Gross profit ({currency})",
+        "model_name": "Product",
+    },
+)
+
+fig_products.update_layout(
+    xaxis_title=f"Gross profit ({currency})",
+    yaxis_title="Product",
 )
 
 st.plotly_chart(
     fig_products,
-    use_container_width=True
+    use_container_width=True,
 )
-
-
-# --------------------------------------------------
-# Detailed Profitability Table
-# --------------------------------------------------
 
 st.divider()
 
-st.subheader("Detailed Product Profitability")
+# --------------------------------------------------
+# Monthly Gross Profit Trend
+# --------------------------------------------------
 
-st.dataframe(
-    product_analysis.sort_values(
-        "gross_profit",
-        ascending=False
-    ),
-    use_container_width=True,
-    hide_index=True
+st.subheader("Monthly Gross Profit Trend")
+
+monthly_data = (
+    filtered.assign(
+        month=filtered["order_date"]
+        .dt.to_period("M")
+        .astype(str)
+    )
+    .groupby("month", as_index=False)
+    .agg(
+        net_sales=("estimated_sales", "sum"),
+        cost_of_goods_sold=("purchase_cost", "sum"),
+        gross_profit=("gross_profit", "sum"),
+    )
 )
 
+fig_monthly = px.line(
+    monthly_data,
+    x="month",
+    y=[
+        "net_sales",
+        "cost_of_goods_sold",
+        "gross_profit",
+    ],
+    markers=True,
+    labels={
+        "value": f"Amount ({currency})",
+        "month": "Month",
+        "variable": "Measure",
+    },
+)
 
-st.caption("QORVEX | Retail Profitability Intelligence")
+fig_monthly.update_layout(
+    xaxis_title="Month",
+    yaxis_title=f"Amount ({currency})",
+)
+
+st.plotly_chart(
+    fig_monthly,
+    use_container_width=True,
+)
+
+st.divider()
+
+# --------------------------------------------------
+# Detailed Order-Line Profitability
+# --------------------------------------------------
+
+st.subheader("Detailed Order-Line Profitability")
+
+display_columns = [
+    "order_number",
+    "order_date",
+    "order_status",
+    "branch_name",
+    "brand",
+    "category",
+    "sku",
+    "model_name",
+    "quantity",
+    "price",
+    "gross_sales",
+    "discount_amount",
+    "estimated_sales",
+    "unit_purchase_cost",
+    "purchase_cost",
+    "gross_profit",
+    "gross_margin_pct",
+]
+
+display_columns = [
+    column
+    for column in display_columns
+    if column in filtered.columns
+]
+
+st.dataframe(
+    filtered[display_columns].sort_values(
+        "order_date",
+        ascending=False,
+    ),
+    use_container_width=True,
+    hide_index=True,
+)
+
+# --------------------------------------------------
+# Footer
+# --------------------------------------------------
+
+st.caption(
+    "QORVEX | Program 02 · Profitability Analysis"
+)

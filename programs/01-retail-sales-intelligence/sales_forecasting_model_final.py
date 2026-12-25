@@ -20,11 +20,18 @@ from sklearn.metrics import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-OUTPUT_DIR = PROJECT_ROOT / "programs/01-retail-sales-intelligence/outputs"
-MODEL_DIR = PROJECT_ROOT / "programs/01-retail-sales-intelligence/models"
+PROGRAM_DIR = PROJECT_ROOT / "programs/01-retail-sales-intelligence"
+OUTPUT_ROOT = PROGRAM_DIR / "outputs"
+PROGRAM_OUTPUT_DIR = OUTPUT_ROOT / "program_06_sales_forecasting"
 
-FEATURES_FILE = OUTPUT_DIR / "sales_forecasting_features_v2.csv"
+FEATURES_FILE = (
+    PROGRAM_OUTPUT_DIR / "features" / "sales_forecasting_features_v2.csv"
+)
+EVALUATION_DIR = PROGRAM_OUTPUT_DIR / "evaluation"
+PREDICTIONS_DIR = PROGRAM_OUTPUT_DIR / "predictions"
 
+# Keep trained model artifacts in the existing models directory.
+MODEL_DIR = PROGRAM_DIR / "models"
 MODEL_FILE = MODEL_DIR / "sales_forecasting_rf_final.joblib"
 
 FEATURES = ["lag_7", "lag_14", "lag_30"]
@@ -109,9 +116,12 @@ def save_results(model, metrics, test_df, predictions):
 
     joblib.dump(model, MODEL_FILE)
 
+    EVALUATION_DIR.mkdir(parents=True, exist_ok=True)
+    PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
+
     metrics_df = pd.DataFrame([metrics])
     metrics_df.to_csv(
-        OUTPUT_DIR / "sales_forecasting_final_metrics.csv",
+        EVALUATION_DIR / "sales_forecasting_final_metrics.csv",
         index=False,
     )
 
@@ -125,7 +135,7 @@ def save_results(model, metrics, test_df, predictions):
     })
 
     predictions_df.to_csv(
-        OUTPUT_DIR / "sales_forecasting_final_predictions.csv",
+        PREDICTIONS_DIR / "sales_forecasting_final_predictions.csv",
         index=False,
     )
 

@@ -1,132 +1,288 @@
 
-import sys
-from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_ROOT))
-
-from shared.load_sales_data import load_sales_data
+import pandas as pd
 
 
-def main():
+REQUIRED_COLUMNS = {
+    "order_id",
+    "order_item_id",
+    "customer_id",
+    "product_id",
+    "category",
+    "brand",
+    "model_name",
+    "quantity",
+    "estimated_sales",
+    "purchase_cost",
+    "gross_profit",
+    "order_date",
+}
 
-    df = load_sales_data()
 
-    # 1. Overall product performance
-    product_performance = (
-        df.groupby(
-            ["product_id", "category", "brand", "model_name"]
+def calculate_product_performance(sales_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Calculate product-level performance metrics.
+
+    Input grain:
+        One row per order item.
+
+    Output grain:
+        One row per product.
+    """
+    if sales_df.empty:
+        return pd.DataFrame()
+
+    missing_columns = REQUIRED_COLUMNS.difference(sales_df.columns)
+    if missing_columns:
+        raise ValueError(
+            "Missing required columns: "
+            + ", ".join(sorted(missing_columns))
         )
-        .agg(
-            total_orders=("order_id", "count"),
-            unique_customers=("customer_id", "nunique"),
-            total_sales=("estimated_sales", "sum"),
-            average_selling_price=("price", "mean")
-        )
-        .reset_index()
-    )
 
-    # 2. Calculate sales contribution
-    total_sales = product_performance["total_sales"].sum()
+    df = sales_df.copy()
 
-    product_performance["sales_share"] = (
-        product_performance["total_sales"]
-        / total_sales * 100
-    )
-
-    # 3. Rank products by sales volume
-    product_performance["sales_volume_rank"] = (
-        product_performance["total_orders"]
-        .rank(method="min", ascending=False)
-        .astype(int)
-    )
-
-    # 4. Top 10 products by sales volume
-    top_products = product_performance.nlargest(
-        10, "total_orders"
-    )
-
-    # 5. Bottom 10 products by sales volume
-    bottom_products = product_performance.nsmallest(
-        10, "total_orders"
-    )
-
-    display_columns = [
-        "product_id",
-        "category",
-        "brand",
-        "model_name",
-        "total_orders",
-        "total_sales",
-        "sales_share"
+    numeric_columns = [
+        "quantity",
+        "estimated_sales",
+        "purchase_cost",
+        "gross_profit",
     ]
 
-    # 6. Display top 10 products
-    print("\nTOP 10 PRODUCTS BY SALES VOLUME")
-    print("=" * 90)
+    for column in numeric_columns:
+        df[column] = pd.to_numeric(df[column], errors="coerce").fillna(0)
 
-    print(
-        top_products[display_columns]
-        .to_string(index=False, formatters={
-            "total_sales": "{:,.0f}".format,
-            "sales_share": "{:.2f}%".format
-        })
-    )
-
-    # 7. Display bottom 10 products
-    print("\nBOTTOM 10 PRODUCTS BY SALES VOLUME")
-    print("=" * 90)
-
-    print(
-        bottom_products[display_columns]
-        .to_string(index=False, formatters={
-            "total_sales": "{:,.0f}".format,
-            "sales_share": "{:.2f}%".format
-        })
-    )
-
-    # 8. Product performance summary
-    print("\nPRODUCT PERFORMANCE SUMMARY")
-    print("=" * 60)
-
-    print(f"Total products: {len(product_performance)}")
-    print(f"Total orders: {product_performance['total_orders'].sum():,}")
-    print(
-        f"Average orders per product: "
-        f"{product_performance['total_orders'].mean():.2f}"
-    )
-
-    # 9. Save complete analysis
-    output_dir = Path(__file__).resolve().parent / "outputs"
-    output_dir.mkdir(exist_ok=True)
-
-    product_performance.to_csv(
-        output_dir / "product_performance.csv",
-        index=False
-    )
-
-    print(f"\nFull report saved to: {output_dir}")
-
-    # 10. Identify duplicate product names
-    print("\nDUPLICATE PRODUCT NAMES")
-    print("=" * 60)
-
-    duplicates = (
-        df.groupby(["brand", "model_name"])
-        .agg(
-            product_ids=("product_id", "nunique"),
-            categories=("category", "nunique"),
-            prices=("price", "nunique")
+    grouped = (
+        df.groupby(
+            ["product_id", "category", "brand", "model_name"],
+            dropna=False,
+            as_index=False,
         )
-        .query("product_ids > 1")
-        .reset_index()
+        .agg(
+            total_orders=("order_id", "nunique"),
+            order_item_count=("order_item_id", "nunique"),
+            unique_customers=("customer_id", "nunique"),
+            units_sold=("quantity", "sum"),
+            total_revenue=("estimated_sales", "sum"),
+            total_cost=("purchase_cost", "sum"),
+            total_gross_profit=("gross_profit", "sum"),
+        )
     )
 
-    if duplicates.empty:
-        print("No duplicate product names found.")
-    else:
-        print(duplicates.to_string(index=False))
+    grouped["gross_margin_pct"] = (
+        grouped["total_gross_profit"]
+        .div(grouped["total_revenue"].where(grouped["total_revenue"] != 0))
+        .mul(100)
+        .fillna(0)
+    )
+
+    grouped["average_selling_price"] = (
+        grouped["total_revenue"]
+        .div(grouped["units_sold"].where(grouped["units_sold"] != 0))
+        .fillna(0)
+    )
+
+    total_revenue = grouped["total_revenue"].sum()
+    total_profit = grouped["total_gross_profit"].sum()
+    total_units = grouped["units_sold"].sum()
+
+    grouped["revenue_share_pct"] = (
+        grouped["total_revenue"] / total_revenue * 100
+        if total_revenue > 0
+        else 0
+    )
+
+    grouped["profit_share_pct"] = (
+        grouped["total_gross_profit"] / total_profit * 100
+        if total_profit > 0
+        else 0
+    )
+
+    grouped["units_share_pct"] = (
+        grouped["units_sold"] / total_units * 100
+        if total_units > 0
+        else 0
+    )
+
+    rank_metrics = {
+        "revenue_rank": "total_revenue",
+        "units_sold_rank": "units_sold",
+        "gross_profit_rank": "total_gross_profit",
+        "gross_margin_rank": "gross_margin_pct",
+    }
+
+    for rank_column, metric_column in rank_metrics.items():
+        grouped[rank_column] = (
+            grouped[metric_column]
+            .rank(method="min", ascending=False)
+            .astype(int)
+        )
+
+    return grouped.sort_values(
+        "total_revenue",
+        ascending=False,
+    ).reset_index(drop=True)
 
 
-if __name__ == "__main__":
-    main()
+def summarize_product_performance(
+    product_df: pd.DataFrame,
+) -> dict:
+    """Return overall product performance KPIs."""
+    if product_df.empty:
+        return {
+            "total_products": 0,
+            "total_orders": 0,
+            "total_units_sold": 0,
+            "total_revenue": 0,
+            "total_cost": 0,
+            "total_gross_profit": 0,
+            "gross_margin_pct": 0,
+            "average_revenue_per_product": 0,
+        }
+
+    total_revenue = product_df["total_revenue"].sum()
+    total_cost = product_df["total_cost"].sum()
+    total_profit = product_df["total_gross_profit"].sum()
+    total_products = product_df["product_id"].nunique()
+
+    return {
+        "total_products": total_products,
+        "total_orders": int(product_df["total_orders"].sum()),
+        "total_units_sold": product_df["units_sold"].sum(),
+        "total_revenue": total_revenue,
+        "total_cost": total_cost,
+        "total_gross_profit": total_profit,
+        "gross_margin_pct": (
+            total_profit / total_revenue * 100
+            if total_revenue > 0
+            else 0
+        ),
+        "average_revenue_per_product": (
+            total_revenue / total_products
+            if total_products > 0
+            else 0
+        ),
+    }
+
+
+def group_product_performance(
+    sales_df: pd.DataFrame,
+    dimensions: list[str],
+) -> pd.DataFrame:
+    """
+    Aggregate product performance by one or more dimensions,
+    such as category or brand.
+    """
+    if sales_df.empty:
+        return pd.DataFrame()
+
+    allowed_dimensions = {
+        "category",
+        "brand",
+        "branch_name",
+        "sales_channel_name",
+    }
+
+    invalid_dimensions = set(dimensions).difference(allowed_dimensions)
+    if invalid_dimensions:
+        raise ValueError(
+            "Unsupported dimensions: "
+            + ", ".join(sorted(invalid_dimensions))
+        )
+
+    missing_columns = set(dimensions).difference(sales_df.columns)
+    if missing_columns:
+        raise ValueError(
+            "Missing grouping columns: "
+            + ", ".join(sorted(missing_columns))
+        )
+
+    required = {
+        "order_id",
+        "order_item_id",
+        "customer_id",
+        "quantity",
+        "estimated_sales",
+        "purchase_cost",
+        "gross_profit",
+    }
+    missing_columns = required.difference(sales_df.columns)
+
+    if missing_columns:
+        raise ValueError(
+            "Missing required columns: "
+            + ", ".join(sorted(missing_columns))
+        )
+
+    result = (
+        sales_df.groupby(
+            dimensions,
+            dropna=False,
+            as_index=False,
+        )
+        .agg(
+            total_products=("product_id", "nunique"),
+            total_orders=("order_id", "nunique"),
+            order_item_count=("order_item_id", "nunique"),
+            unique_customers=("customer_id", "nunique"),
+            units_sold=("quantity", "sum"),
+            total_revenue=("estimated_sales", "sum"),
+            total_cost=("purchase_cost", "sum"),
+            total_gross_profit=("gross_profit", "sum"),
+        )
+    )
+
+    result["gross_margin_pct"] = (
+        result["total_gross_profit"]
+        .div(result["total_revenue"].where(result["total_revenue"] != 0))
+        .mul(100)
+        .fillna(0)
+    )
+
+    return result.sort_values(
+        "total_revenue",
+        ascending=False,
+    ).reset_index(drop=True)
+
+
+def calculate_monthly_product_trend(
+    sales_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Calculate monthly product sales and profit trends."""
+    if sales_df.empty:
+        return pd.DataFrame()
+
+    required = {
+        "order_date",
+        "quantity",
+        "estimated_sales",
+        "gross_profit",
+    }
+    missing_columns = required.difference(sales_df.columns)
+
+    if missing_columns:
+        raise ValueError(
+            "Missing required columns: "
+            + ", ".join(sorted(missing_columns))
+        )
+
+    df = sales_df.copy()
+    df["order_date"] = pd.to_datetime(
+        df["order_date"],
+        errors="coerce",
+    )
+    df = df.dropna(subset=["order_date"])
+
+    if df.empty:
+        return pd.DataFrame()
+
+    df["month"] = df["order_date"].dt.to_period("M").astype(str)
+
+    return (
+        df.groupby("month", as_index=False)
+        .agg(
+            units_sold=("quantity", "sum"),
+            total_revenue=("estimated_sales", "sum"),
+            total_gross_profit=("gross_profit", "sum"),
+        )
+        .sort_values("month")
+        .reset_index(drop=True)
+    )

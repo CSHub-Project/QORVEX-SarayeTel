@@ -1,197 +1,288 @@
 
-import sys
-import sqlite3
-from pathlib import Path
+from __future__ import annotations
 
 import pandas as pd
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_ROOT))
 
-from shared.load_sales_data import load_sales_data
-
-DB_PATH = PROJECT_ROOT / "datasets" / "sales" / "sarayetel.db"
-
-
-def load_branch_staff_data():
-
-    # Load sales and product information
-    sales = load_sales_data()
-
-    # Load branch, staff and product cost information
-    with sqlite3.connect(DB_PATH) as conn:
-
-        assignments = pd.read_sql_query("""
-            SELECT
-                oa.order_id,
-                b.branch_id,
-                b.branch_name,
-                b.city,
-                s.staff_id,
-                s.staff_name
-            FROM order_assignments oa
-            JOIN branches b
-                ON oa.branch_id = b.branch_id
-            JOIN sales_staff s
-                ON oa.staff_id = s.staff_id
-        """, conn)
-
-        costs = pd.read_sql_query("""
-            SELECT
-                product_id,
-                purchase_cost
-            FROM product_costs
-        """, conn)
-
-    # Combine datasets
-    df = sales.merge(
-        assignments,
-        on="order_id",
-        how="inner",
-        validate="one_to_one"
-    )
-
-    df = df.merge(
-        costs,
-        on="product_id",
-        how="left",
-        validate="many_to_one"
-    )
-
-    if df["purchase_cost"].isna().any():
-        raise ValueError("Some products have no purchase cost.")
-
-    # Calculate financial metrics
-    df["estimated_revenue"] = df["price"]
-    df["estimated_cost"] = df["purchase_cost"]
-    df["gross_profit"] = (
-        df["estimated_revenue"] - df["estimated_cost"]
-    )
-
-    if (df["gross_profit"] < 0).any():
-        raise ValueError("Negative gross profit detected.")
-
-    return df
+REQUIRED_COLUMNS = {
+    "order_id",
+    "order_item_id",
+    "customer_id",
+    "branch_id",
+    "branch_name",
+    "staff_id",
+    "staff_name",
+    "quantity",
+    "estimated_sales",
+    "purchase_cost",
+    "gross_profit",
+    "order_date",
+}
 
 
-def calculate_performance(df, group_columns):
+def _validate_sales_data(df: pd.DataFrame) -> None:
+    """Validate the order-item-level sales dataset."""
+    missing = REQUIRED_COLUMNS.difference(df.columns)
 
-    result = (
-        df.groupby(group_columns)
-        .agg(
-            total_orders=("order_id", "nunique"),
-            units_sold=("product_id", "count"),
-            unique_customers=("customer_id", "nunique"),
-            revenue=("estimated_revenue", "sum"),
-            total_cost=("estimated_cost", "sum"),
-            gross_profit=("gross_profit", "sum")
+    if missing:
+        raise ValueError(
+            "Missing required columns: "
+            + ", ".join(sorted(missing))
         )
-        .reset_index()
-    )
 
-    result["gross_margin"] = (
-        result["gross_profit"] / result["revenue"] * 100
-    )
+    if df["order_item_id"].duplicated().any():
+        raise ValueError(
+            "Duplicate order_item_id values detected. "
+            "Sales data must contain one row per order item."
+        )
 
-    result["revenue_share"] = (
-        result["revenue"] / result["revenue"].sum() * 100
-    )
 
-    result["profit_share"] = (
-        result["gross_profit"] /
-        result["gross_profit"].sum() * 100
+def _prepare_sales_data(df: pd.DataFrame) -> pd.DataFrame:
+    """Prepare a safe copy of the input sales dataset."""
+    if df.empty:
+        return df.copy()
+
+    _validate_sales_data(df)
+
+    result = df.copy()
+
+    numeric_columns = [
+        "quantity",
+        "estimated_sales",
+        "purchase_cost",
+        "gross_profit",
+    ]
+
+    for column in numeric_columns:
+        result[column] = pd.to_numeric(
+            result[column],
+            errors="coerce",
+        ).fillna(0)
+
+    result["order_date"] = pd.to_datetime(
+        result["order_date"],
+        errors="coerce",
     )
 
     return result
 
 
-def display_report(title, df, sort_by):
+def calculate_performance(
+    df: pd.DataFrame,
+    group_columns: list[str],
+) -> pd.DataFrame:
+    """
+    Calculate branch or sales-staff performance.
 
-    print(f"\n{title}")
-    print("=" * 110)
+    Input grain:
+        One row per order item.
 
-    result = df.sort_values(
-        sort_by,
-        ascending=False
+    Typical grouping:
+        Branch:
+            ["branch_id", "branch_name"]
+
+        Sales staff:
+            ["staff_id", "staff_name", "branch_id", "branch_name"]
+    """
+    if df.empty:
+        return pd.DataFrame()
+
+    data = _prepare_sales_data(df)
+
+    allowed_dimensions = {
+        "branch_id",
+        "branch_name",
+        "staff_id",
+        "staff_name",
+    }
+
+    if not group_columns:
+        raise ValueError("At least one grouping column is required.")
+
+    invalid_dimensions = set(group_columns).difference(
+        allowed_dimensions
     )
 
-    print(
-        result.to_string(
-            index=False,
-            formatters={
-                "revenue": "{:,.0f}".format,
-                "total_cost": "{:,.0f}".format,
-                "gross_profit": "{:,.0f}".format,
-                "gross_margin": "{:.2f}%".format,
-                "revenue_share": "{:.2f}%".format,
-                "profit_share": "{:.2f}%".format
-            }
+    if invalid_dimensions:
+        raise ValueError(
+            "Unsupported grouping columns: "
+            + ", ".join(sorted(invalid_dimensions))
+        )
+
+    missing_dimensions = set(group_columns).difference(data.columns)
+
+    if missing_dimensions:
+        raise ValueError(
+            "Missing grouping columns: "
+            + ", ".join(sorted(missing_dimensions))
+        )
+
+    result = (
+        data.groupby(
+            group_columns,
+            dropna=False,
+            as_index=False,
+        )
+        .agg(
+            total_orders=("order_id", "nunique"),
+            order_item_rows=("order_item_id", "nunique"),
+            units_sold=("quantity", "sum"),
+            unique_customers=("customer_id", "nunique"),
+            revenue=("estimated_sales", "sum"),
+            total_cost=("purchase_cost", "sum"),
+            gross_profit=("gross_profit", "sum"),
         )
     )
 
+    result["gross_margin_pct"] = (
+        result["gross_profit"]
+        .div(result["revenue"].where(result["revenue"] != 0))
+        .mul(100)
+        .fillna(0)
+    )
 
-def main():
+    total_revenue = result["revenue"].sum()
+    total_profit = result["gross_profit"].sum()
 
-    df = load_branch_staff_data()
+    result["revenue_share_pct"] = (
+        result["revenue"] / total_revenue * 100
+        if total_revenue > 0
+        else 0
+    )
 
-    branch_performance = calculate_performance(
+    result["profit_share_pct"] = (
+        result["gross_profit"] / total_profit * 100
+        if total_profit > 0
+        else 0
+    )
+
+    result["average_order_value"] = (
+        result["revenue"]
+        .div(result["total_orders"].where(result["total_orders"] != 0))
+        .fillna(0)
+    )
+
+    result["average_revenue_per_unit"] = (
+        result["revenue"]
+        .div(result["units_sold"].where(result["units_sold"] != 0))
+        .fillna(0)
+    )
+
+    result = result.sort_values(
+        "revenue",
+        ascending=False,
+    ).reset_index(drop=True)
+
+    result["revenue_rank"] = (
+        result["revenue"]
+        .rank(method="min", ascending=False)
+        .astype(int)
+    )
+
+    result["profit_rank"] = (
+        result["gross_profit"]
+        .rank(method="min", ascending=False)
+        .astype(int)
+    )
+
+    return result
+
+
+def summarize_performance(df: pd.DataFrame) -> dict:
+    """Calculate overall branch and staff performance KPIs."""
+    if df.empty:
+        return {
+            "total_branches": 0,
+            "total_staff": 0,
+            "total_orders": 0,
+            "order_item_rows": 0,
+            "units_sold": 0,
+            "unique_customers": 0,
+            "revenue": 0,
+            "total_cost": 0,
+            "gross_profit": 0,
+            "gross_margin_pct": 0,
+        }
+
+    data = _prepare_sales_data(df)
+
+    revenue = data["estimated_sales"].sum()
+    cost = data["purchase_cost"].sum()
+    profit = data["gross_profit"].sum()
+
+    return {
+        "total_branches": data["branch_id"].nunique(),
+        "total_staff": data["staff_id"].nunique(),
+        "total_orders": data["order_id"].nunique(),
+        "order_item_rows": data["order_item_id"].nunique(),
+        "units_sold": data["quantity"].sum(),
+        "unique_customers": data["customer_id"].nunique(),
+        "revenue": revenue,
+        "total_cost": cost,
+        "gross_profit": profit,
+        "gross_margin_pct": (
+            profit / revenue * 100
+            if revenue > 0
+            else 0
+        ),
+    }
+
+
+def calculate_monthly_performance(
+    df: pd.DataFrame,
+    group_column: str,
+) -> pd.DataFrame:
+    """
+    Calculate monthly performance by branch or sales staff.
+
+    group_column:
+        "branch_name" or "staff_name"
+    """
+    if df.empty:
+        return pd.DataFrame()
+
+    allowed_dimensions = {"branch_name", "staff_name"}
+
+    if group_column not in allowed_dimensions:
+        raise ValueError(
+            "group_column must be 'branch_name' or 'staff_name'."
+        )
+
+    data = _prepare_sales_data(df)
+    data = data.dropna(subset=["order_date"])
+
+    if data.empty:
+        return pd.DataFrame()
+
+    data["month"] = data["order_date"].dt.to_period("M").astype(str)
+
+    return (
+        data.groupby(
+            ["month", group_column],
+            dropna=False,
+            as_index=False,
+        )
+        .agg(
+            total_orders=("order_id", "nunique"),
+            units_sold=("quantity", "sum"),
+            revenue=("estimated_sales", "sum"),
+            gross_profit=("gross_profit", "sum"),
+        )
+        .sort_values(["month", group_column])
+        .reset_index(drop=True)
+    )
+
+
+def calculate_branch_staff_matrix(
+    df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Calculate performance for each staff member within each branch."""
+    return calculate_performance(
         df,
-        ["branch_id", "branch_name", "city"]
+        [
+            "branch_id",
+            "branch_name",
+            "staff_id",
+            "staff_name",
+        ],
     )
-
-    staff_performance = calculate_performance(
-        df,
-        ["staff_id", "staff_name", "branch_name"]
-    )
-
-    # Overall performance
-    total_revenue = df["estimated_revenue"].sum()
-    total_cost = df["estimated_cost"].sum()
-    total_profit = df["gross_profit"].sum()
-
-    print("\nOVERALL PERFORMANCE")
-    print("=" * 60)
-
-    print(f"Total orders: {df['order_id'].nunique():,}")
-    print(f"Total units sold: {len(df):,}")
-    print(f"Total revenue: {total_revenue:,.0f}")
-    print(f"Total cost: {total_cost:,.0f}")
-    print(f"Gross profit: {total_profit:,.0f}")
-    print(
-        f"Gross margin: "
-        f"{total_profit / total_revenue * 100:.2f}%"
-    )
-
-    # Branch performance
-    display_report(
-        "BRANCH PERFORMANCE",
-        branch_performance,
-        "gross_profit"
-    )
-
-    # Staff performance
-    display_report(
-        "SALES STAFF PERFORMANCE",
-        staff_performance,
-        "gross_profit"
-    )
-
-    # Save reports
-    output_dir = Path(__file__).resolve().parent / "outputs"
-    output_dir.mkdir(exist_ok=True)
-
-    branch_performance.to_csv(
-        output_dir / "branch_performance.csv",
-        index=False
-    )
-
-    staff_performance.to_csv(
-        output_dir / "staff_performance.csv",
-        index=False
-    )
-
-    print(f"\nReports saved to: {output_dir}")
-
-
-if __name__ == "__main__":
-    main()

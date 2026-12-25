@@ -18,7 +18,8 @@ from sales_forecasting import prepare_daily_sales
 BASE_DIR = Path(__file__).resolve().parent
 
 OUTPUT_DIR = BASE_DIR / "outputs"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+FEATURES_DIR = OUTPUT_DIR / "program_06_sales_forecasting" / "features"
+FEATURES_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # --------------------------------------------------
@@ -158,7 +159,7 @@ def main():
     ).reset_index(drop=True)
 
     output_file = (
-        OUTPUT_DIR / "sales_forecasting_features_v2.csv"
+        FEATURES_DIR / "sales_forecasting_features_v2.csv"
     )
 
     model_df.to_csv(
